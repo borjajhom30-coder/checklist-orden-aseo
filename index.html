@@ -1195,7 +1195,7 @@ function mostrarDetalleZona(zona, registros){
    PESTAÑA 4: EQUIPOS
    ============================================================ */
 const EQUIPOS_BASE = [
-  { nombre: "Elevador", puntos: ["Elevador", "Tableros eléctricos", "Bomba hidráulica 1", "Bomba hidráulica 2"] },
+  { nombre: "Elevador", puntos: ["Elevador", "Tableros eléctricos", "Bomba hidráulica 1", "Bomba hidráulica 2", "Teflones guía", "Cilindros de elevador"] },
   { nombre: "Banda Sumergida", puntos: ["Kit de arrastre de banda", "Motorreductor", "Tubos o pasta de banda", "Tablero eléctrico"] },
   { nombre: "Banda de clasificación", puntos: ["Kit de arrastre de banda", "Motorreductor", "Tubos o pasta de banda", "Tablero eléctrico"] },
   { nombre: "Banda de empaque", puntos: ["Kit de arrastre de banda", "Motorreductor", "Tubos o pasta de banda", "Tablero eléctrico"] },
@@ -1207,9 +1207,15 @@ const EQUIPOS_BASE = [
   { nombre: "Puerta de servicio", puntos: ["Puerta"] },
   { nombre: "Puerta de muelle", puntos: ["Sensores", "Cadena", "Motor de la puerta"] }
 ];
+// Numeros de Pallet Jack que existen fisicamente en la planta (1 al 12).
+// Si uno se daña definitivamente, NO se edita esta lista: se usa el boton
+// "Dar de baja este equipo" dentro de la app (pantalla de Pendientes del
+// equipo). Eso lo oculta automaticamente del listado, sin tener que volver
+// a subir el archivo HTML.
+const NUMEROS_PALLET_JACK = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const EQUIPOS = EQUIPOS_BASE.concat(
-  Array.from({ length: 12 }, (_, i) => ({
-    nombre: "Pallet Jack " + String(i + 1).padStart(2, "0"),
+  NUMEROS_PALLET_JACK.map((n) => ({
+    nombre: "Pallet Jack " + String(n).padStart(2, "0"),
     puntos: ["Llantas", "Balineras", "Gato", "Chasis"]
   }))
 );
@@ -1217,6 +1223,7 @@ const EQUIPOS = EQUIPOS_BASE.concat(
 let cacheEquipos = null;
 let cacheEquiposTimestamp = null;
 let actualizandoEquiposEnSegundoPlano = false;
+let equiposBaja = new Set();
 
 const estadoEquipos = {
   pantalla: "inicio", // inicio | equipo | pendientes-equipo | detalle-pendiente
@@ -1238,12 +1245,41 @@ async function listarEquiposSupabase(){
   return data;
 }
 
+async function listarEquiposBajaSupabase(){
+  const { data, error } = await sb.from("equipos_baja").select("equipo");
+  if (error) throw new Error(error.message);
+  return (data || []).map(r => r.equipo);
+}
+
 async function pedirListadoEquipos(forzar){
   if (cacheEquipos && !forzar) return cacheEquipos;
-  const registros = await listarEquiposSupabase();
+  const [registros, bajas] = await Promise.all([
+    listarEquiposSupabase(),
+    listarEquiposBajaSupabase().catch(() => [])
+  ]);
+  equiposBaja = new Set(bajas);
   cacheEquipos = registros;
   cacheEquiposTimestamp = new Date();
   return registros;
+}
+
+async function darDeBajaEquipo(nombreEquipo, motivo, supervisor){
+  const { error: errBaja } = await sb
+    .from("equipos_baja")
+    .insert({ equipo: nombreEquipo, motivo: motivo || "", supervisor: supervisor || "" });
+  if (errBaja) throw new Error(errBaja.message);
+
+  const { error: errCierre } = await sb
+    .from("equipos_registros")
+    .update({
+      resuelto: true,
+      fecha_resuelto: new Date().toISOString(),
+      observacion_resuelto: "Equipo dado de baja: " + (motivo || "")
+    })
+    .eq("equipo", nombreEquipo)
+    .eq("estado", "Malo")
+    .eq("resuelto", false);
+  if (errCierre) throw new Error(errCierre.message);
 }
 
 async function crearLoteEquipo(nombreEquipo, supervisor, items){
@@ -1395,6 +1431,7 @@ function pintarInicioEquipos(registros){
   `);
   const grilla = tarjetaEquipos.querySelector("#grilla-equipos");
   EQUIPOS.forEach((equipo, idx) => {
+    if (equiposBaja.has(equipo.nombre)) return;
     const info = ultimoEstadoEquipo(equipo.nombre, registros);
     let claseBadge = "badge-gris";
     if (info){ claseBadge = info.estado === "Malo" ? "badge-rojo" : "badge-verde"; }
@@ -1479,7 +1516,65 @@ function vistaPendientesEquipo(){
   });
   cont.appendChild(btnCompleta);
 
+  // Por ahora, "Dar de baja" solo se ofrece para Pallet Jack (unidades individuales
+  // que se dañan y se retiran una por una). Mas adelante se puede habilitar para
+  // cualquier equipo quitando esta condicion.
+  if (nombreEquipo.startsWith("Pallet Jack")){
+    cont.appendChild(vistaDarDeBajaEquipo(nombreEquipo));
+  }
+
   return cont;
+}
+
+function vistaDarDeBajaEquipo(nombreEquipo){
+  const tarjeta = el(`
+    <div class="tarjeta" style="border:1.5px solid var(--rojo); margin-top:14px;">
+      <h2 style="color:var(--rojo);">Dar de baja este equipo</h2>
+      <p style="font-size:12px;color:var(--gris);">
+        Úsalo solo si <strong>${nombreEquipo}</strong> se dañó definitivamente y no se va a reparar.
+        Esto lo quita de la lista de equipos y cierra automáticamente los pendientes que tenga abiertos.
+        No se puede deshacer desde la app.
+      </p>
+      <label class="campo">Motivo de la baja</label>
+      <textarea rows="2" id="motivo-baja-equipo" placeholder="Ej: Se partió el chasis, no tiene reparación"></textarea>
+      <button class="boton" id="btn-dar-baja" style="background:var(--rojo); margin-top:10px;">Dar de baja definitivamente</button>
+    </div>
+  `);
+
+  const btnBaja = tarjeta.querySelector("#btn-dar-baja");
+  btnBaja.addEventListener("click", () => {
+    const motivo = tarjeta.querySelector("#motivo-baja-equipo").value.trim();
+    if (!motivo){
+      mostrarToast("Escribe el motivo de la baja", true);
+      return;
+    }
+    if (btnBaja.dataset.confirmando === "1"){
+      confirmarBajaEquipo(nombreEquipo, motivo, btnBaja);
+    } else {
+      btnBaja.dataset.confirmando = "1";
+      btnBaja.textContent = "¿Seguro? Toca de nuevo para confirmar";
+    }
+  });
+
+  return tarjeta;
+}
+
+async function confirmarBajaEquipo(nombreEquipo, motivo, btn){
+  btn.disabled = true;
+  btn.textContent = "Guardando...";
+  try{
+    await darDeBajaEquipo(nombreEquipo, motivo, estadoEquipos.supervisor);
+    mostrarToast("Equipo dado de baja ✅");
+    cacheEquipos = null;
+    estadoEquipos.pantalla = "inicio";
+    estadoEquipos.equipoSeleccionadoPendiente = null;
+    renderEquipos();
+  } catch(err){
+    mostrarToast("Error al dar de baja: " + err.message, true);
+    btn.disabled = false;
+    btn.dataset.confirmando = "";
+    btn.textContent = "Dar de baja definitivamente";
+  }
 }
 
 function vistaDetallePendienteEquipo(){
